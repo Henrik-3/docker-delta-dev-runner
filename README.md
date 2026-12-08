@@ -48,5 +48,8 @@ settings.
 
 `ghcr.io/henrik-3/delta-runner` is built for amd64 and arm64 by
 [a workflow](.github/workflows/delta-runner-image.yml). The workflow checks for new stable Delta releases every 6
-hours, builds and smoke-tests the image, and then pushes `:<delta-version>` and `:latest`. To build it yourself, run
+hours, builds and smoke-tests the image, and then pushes `:<delta-version>` and `:latest`. Each architecture
+tracks its own latest version, because Delta can publish one later than the other (0.31.3 had no arm64 build at
+first). `:latest` is therefore the newest version available per architecture, and `:<delta-version>` may lack an
+architecture until Delta publishes it. To build it yourself, run
 `docker compose build`.

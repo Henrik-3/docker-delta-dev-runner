@@ -20,16 +20,31 @@ permissions:
 concurrency:
   group: delta-runner-image
 
+env:
+  # Delta can publish an architecture later than the others (0.31.3 had no linux arm64), so each one
+  # tracks its own latest version; the manifest job merges them.
+  API: https://delta.dev/api/releases/stable/latest/asset?asset=delta&os=linux
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, api_arch: x86_64, runner: ubuntu-latest }
+          - { arch: arm64, api_arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
-      - name: Resolve latest Delta release
+      - name: Resolve latest Delta release for ${{ matrix.arch }}
         id: delta
         run: |
-          version=$(curl -fsSL 'https://delta.dev/api/releases/stable/latest/asset?asset=delta&os=linux&arch=x86_64' | jq -r .version)
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version from release API: $version" >&2; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Empty when this architecture has no artifact yet; the job then does nothing.
+          version=$(curl -sL "$API&arch=${{ matrix.api_arch }}" | jq -r '.version? // empty' 2>/dev/null || true)
+          if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No ${{ matrix.arch }} release available from the API yet."
+          fi
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/delta-runner" >> "$GITHUB_OUTPUT"
 
       - uses: docker/login-action@v4
@@ -41,10 +56,13 @@ jobs:
       - name: Skip if this release is already published
         id: check
         env:
-          REF: ${{ steps.delta.outputs.image }}:${{ steps.delta.outputs.version }}
+          VERSION: ${{ steps.delta.outputs.version }}
+          REF: ${{ steps.delta.outputs.image }}:${{ steps.delta.outputs.version }}-${{ matrix.arch }}
           FORCE: ${{ github.event_name == 'push' || inputs.force }}
         run: |
-          if [[ $FORCE != true ]] && docker manifest inspect "$REF" >/dev/null 2>&1; then
+          if [[ -z $VERSION ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [[ $FORCE != true ]] && docker manifest inspect "$REF" >/dev/null 2>&1; then
             echo "$REF already published, nothing to do."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
@@ -52,24 +70,20 @@ jobs:
       - uses: actions/checkout@v7
         if: steps.check.outputs.skip != 'true'
 
-      - uses: docker/setup-qemu-action@v4
-        if: steps.check.outputs.skip != 'true'
-
       - uses: docker/setup-buildx-action@v4
         if: steps.check.outputs.skip != 'true'
 
-      # Validate before anything is pushed: amd64 image loaded locally and smoke-tested.
-      - name: Build amd64 for testing
+      # Validate before anything is pushed: image loaded locally and smoke-tested (natively, no emulation).
+      - name: Build for testing
         if: steps.check.outputs.skip != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
           build-args: DELTA_VERSION=${{ steps.delta.outputs.version }}
           tags: delta-runner:test
           load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 
       - name: Smoke test
         if: steps.check.outputs.skip != 'true'
@@ -87,31 +101,60 @@ jobs:
           done
           echo "Entrypoint did not reach sign-in:" >&2; docker logs smoke >&2; docker rm -f smoke >/dev/null; exit 1
 
-      - name: Build and push amd64 + arm64
+      - name: Push ${{ matrix.arch }}
         if: steps.check.outputs.skip != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
           build-args: DELTA_VERSION=${{ steps.delta.outputs.version }}
           tags: |
-            ${{ steps.delta.outputs.image }}:${{ steps.delta.outputs.version }}
-            ${{ steps.delta.outputs.image }}:latest
+            ${{ steps.delta.outputs.image }}:${{ steps.delta.outputs.version }}-${{ matrix.arch }}
+            ${{ steps.delta.outputs.image }}:latest-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.delta.outputs.version }}
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 
-      # One release per Delta version; rebuilds of the same version leave it alone.
-      - name: GitHub release
-        if: steps.check.outputs.skip != 'true'
+  # Idempotent: rebuilds `:<version>` and `:latest` from whatever per-arch tags exist, so an architecture that
+  # arrives later is picked up on the next run.
+  manifest:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Merge per-arch images
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.delta.outputs.version }}
-          IMAGE: ${{ steps.delta.outputs.image }}
         run: |
-          gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
-            gh release create "v$VERSION" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Delta $VERSION" \
-              --notes "Image: \`$IMAGE:$VERSION\` (amd64, arm64). Built from Delta stable $VERSION."
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/delta-runner"
+
+          # Create $1 from the per-arch tags $2-<arch> that exist; a no-op if none do.
+          merge() {
+            local sources=() arch
+            for arch in amd64 arm64; do
+              docker manifest inspect "$image:$2-$arch" >/dev/null 2>&1 && sources+=("$image:$2-$arch")
+            done
+            [[ ${#sources[@]} -gt 0 ]] || return 0
+            docker buildx imagetools create -t "$image:$1" "${sources[@]}"
+          }
+
+          merge latest latest
+          for api_arch in x86_64 aarch64; do
+            version=$(curl -sL "$API&arch=$api_arch" | jq -r '.version? // empty' 2>/dev/null || true)
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            merge "$version" "$version"
+            # One release per Delta version; rebuilds of the same version leave it alone.
+            gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+              gh release create "v$version" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Delta $version" \
+                --notes "Image: \`$image:$version\`. Built from Delta stable $version; architectures are added as Delta publishes them."
+          done
